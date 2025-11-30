@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Hologram AI Robot — Web</title>
+<style>
+  :root{--accent:#0af}
+  body{margin:0;background:#000;color:#fff;font-family:Inter, Arial, sans-serif;overflow:hidden}
+  #stage{width:100vw;height:100vh;display:flex;align-items:center;justify-content:center;position:relative}
+  canvas{display:block}
+  #controls{position:fixed;left:12px;top:12px;background:rgba(255,255,255,0.03);backdrop-filter:blur(4px);padding:12px;border-radius:10px}
+  #controls input[type=text], #controls input[type=url]{width:260px;padding:8px;border-radius:6px;border:none;background:#111;color:#fff}
+  #controls button, #controls label{margin-top:6px;display:block}
+  .btn{padding:8px 10px;border-radius:8px;border:none;background:var(--accent);color:#000;cursor:pointer}
+  #status{position:fixed;right:12px;bottom:12px;background:rgba(0,0,0,0.5);padding:8px;border-radius:8px;font-size:13px}
+  #mirrorToggle{margin-left:6px}
+  .small{font-size:13px;color:#ddd}
+  #hostGuide{position:fixed;right:12px;top:12px;background:rgba(255,255,255,0.02);padding:10px;border-radius:8px;max-width:320px}
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<div id="controls">
+  <div>
+    <input id="modelUrl" type="url" placeholder="GLB model URL or leave blank for default" />
+    <button class="btn" id="loadModelBtn">Load Model</button>
+  </div>
+  <div>
+    <input id="userInput" type="text" placeholder="Type message to robot" />
+    <button class="btn" id="sendBtn">Send →</button>
+  </div>
+  <div>
+    <button id="voiceInBtn" class="btn">Start Voice Input</button>
+    <label class="small">Mirror for Pepper's Ghost: <input id="mirrorToggle" type="checkbox" /></label>
+  </div>
+  <div>
+    <label class="small">Lip-sync mode: <select id="lipMode"><option value="simple">Simple (approx)</option><option value="viseme">Viseme (requires TTS timings)</option></select></label>
+  </div>
+  <div>
+    <label class="small">Upload local .glb: <input id="fileUpload" type="file" accept=".glb,.gltf" /></label>
+  </div>
+</div>
+<div id="hostGuide">
+  <strong>Hosting & API</strong>
+  <p class="small">Replace <code>OPENAI_API_KEY</code> in the code with your key. To host: create a GitHub repo, add this HTML as <code>index.html</code>, push, then enable GitHub Pages from the repo settings (use main branch / root). Use HTTPS hosting for API calls.</p>
+  <p class="small">For local testing open via a local server (e.g. <code>npx http-server</code> or Python's <code>python -m http.server 8000</code>).</p>
+</div>
+<div id="status">Status: Ready</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.164.0/build/three.module.js",
+    "GLTFLoader": "https://cdn.jsdelivr.net/npm/three@0.164.0/examples/jsm/loaders/GLTFLoader.js",
+    "DRACOLoader": "https://cdn.jsdelivr.net/npm/three@0.164.0/examples/jsm/loaders/DRACOLoader.js",
+    "OrbitControls": "https://cdn.jsdelivr.net/npm/three@0.164.0/examples/jsm/controls/OrbitControls.js"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'GLTFLoader';
+import { DRACOLoader } from 'DRACOLoader';
+import { OrbitControls } from 'OrbitControls';
+
+// Scene + renderer
+const stage = document.getElementById('stage');
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(35, window.innerWidth/window.innerHeight, 0.1, 100);
+camera.position.set(0,1.5,3);
+const renderer = new THREE.WebGLRenderer({ antialias:true, alpha:true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(window.devicePixelRatio);
+stage.appendChild(renderer.domElement);
+
+const hemi = new THREE.HemisphereLight(0xffffff,0x000000,1.2); scene.add(hemi);
+const dir = new THREE.DirectionalLight(0xffffff,0.6); dir.position.set(2,5,2); scene.add(dir);
+
+// Controls (hidden in projector mode but useful during setup)
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0,1,0);
+controls.update();
+
+// Loaders
+const draco = new DRACOLoader();
+draco.setDecoderPath('https://cdn.jsdelivr.net/npm/three@0.164.0/examples/js/libs/draco/');
+const loader = new GLTFLoader();
+loader.setDRACOLoader(draco);
+
+let robot = null;
+let mixer = null;
+let clock = new THREE.Clock();
+let morphTargets = {};
+let mouthIndex = null; // morph target index
+
+// Default model (small, neutral robot). Replace URL as desired.
+const DEFAULT_MODEL = 'https://cdn.jsdelivr.net/gh/mrdoob/three.js@master/examples/models/gltf/RobotExpressive/RobotExpressive.glb';
+
+async function loadModelFromUrl(url){
+  setStatus('Loading model...');
+  if (robot) { scene.remove(robot); robot.traverse(c=>{ if(c.geometry) c.geometry.dispose(); if(c.material) c.material.dispose(); }); robot=null; }
+  try{
+    const glb = await loader.loadAsync(url);
+    robot = glb.scene;
+    robot.position.set(0, -1.1, 0);
+    robot.rotation.y = Math.PI; // face camera
+    scene.add(robot);
+
+    // animations
+    if (glb.animations && glb.animations.length>0){
+      mixer = new THREE.AnimationMixer(robot);
+      glb.animations.forEach((clip)=>{ mixer.clipAction(clip).play(); });
+    }
+
+    // morph targets detection (for lip-sync / blink if available)
+    robot.traverse(obj=>{
+      if(obj.morphTargetDictionary){
+        const name = obj.name || ('morph_'+Object.keys(morphTargets).length);
+        morphTargets[name] = obj;
+        if(obj.morphTargetDictionary['mouth']!==undefined) mouthIndex = obj.morphTargetDictionary['mouth'];
+        // fallback names — if mouthIndex still null, search keys for likely names
+        if(mouthIndex === null){
+          for(const k in obj.morphTargetDictionary){
+            if(k.toLowerCase().includes('mouth') || k.toLowerCase().includes('jaw')){
+              mouthIndex = obj.morphTargetDictionary[k];
+              break;
+            }
+          }
+        }
+      }
+    });
+
+    setStatus('Model loaded');
+  }catch(err){ console.error(err); setStatus('Model load error'); }
+}
+
+// initial load
+loadModelFromUrl(DEFAULT_MODEL);
+
+// Mirror mode for Pepper's Ghost
+const mirrorToggle = document.getElementById('mirrorToggle');
+mirrorToggle.addEventListener('change', ()=>{
+  renderer.domElement.style.transform = mirrorToggle.checked ? 'scaleX(-1)' : '';
+});
+
+// Basic animation loop
+function animate(){
+  requestAnimationFrame(animate);
+  const dt = clock.getDelta();
+  if(mixer) mixer.update(dt);
+  // idle breathing — small up/down motion
+  if(robot){
+    const t = performance.now()*0.001;
+    robot.position.y = -1.12 + Math.sin(t*0.8)*0.005; // subtle breathing
+    robot.rotation.y += 0.0006; // slow rotation (can be disabled)
+  }
+  renderer.render(scene,camera);
+}
+animate();
+
+// UI bindings
+const loadBtn = document.getElementById('loadModelBtn');
+loadBtn.onclick = ()=>{
+  const url = document.getElementById('modelUrl').value.trim() || DEFAULT_MODEL;
+  loadModelFromUrl(url);
+};
+
+const fileUpload = document.getElementById('fileUpload');
+fileUpload.onchange = async (e)=>{
+  const file = e.target.files[0];
+  if(!file) return;
+  const url = URL.createObjectURL(file);
+  await loadModelFromUrl(url);
+};
+
+// Chat / TTS integration (uses OpenAI Chat API for replies; browser SpeechSynthesis for TTS)
+const sendBtn = document.getElementById('sendBtn');
+sendBtn.onclick = sendMessage;
+
+async function sendMessage(){
+  const input = document.getElementById('userInput');
+  const text = input.value.trim(); if(!text) return;
+  setStatus('Asking AI...');
+
+  try{
+    // NOTE: For security you should proxy this request from your own server to avoid exposing your API key in client-side code.
+    const resp = await fetch('https://api.openai.com/v1/chat/completions',{
+      method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer OPENAI_API_KEY'},
+      body:JSON.stringify({model:'gpt-4o-mini',messages:[{role:'user',content:text}]})
+    });
+    const data = await resp.json();
+    const reply = data.choices?.[0]?.message?.content || 'Sorry, no reply.';
+    speakText(reply);
+    setStatus('AI replied');
+  }catch(err){ console.error(err); setStatus('AI call failed'); }
+}
+
+// Speech synthesis + simple lip-sync
+function speakText(text){
+  if(!window.speechSynthesis) { alert('SpeechSynthesis not supported in this browser'); return; }
+  const utter = new SpeechSynthesisUtterance(text);
+  utter.rate = 1;
+
+  // simple lip-sync: while speaking, animate mouth morph targets (if available)
+  utter.onstart = ()=>{ setStatus('Speaking...'); startSimpleLipSync(); };
+  utter.onend = ()=>{ setStatus('Idle'); stopSimpleLipSync(); };
+
+  // boundary events (may not be supported in all browsers) help drive more granular mouth movement
+  utter.onboundary = (e)=>{ if(e && e.charIndex!==undefined) { if(document.getElementById('lipMode').value==='simple'){ pulseMouth(0.6); } } };
+  speechSynthesis.cancel(); // stop any existing
+  speechSynthesis.speak(utter);
+}
+
+let lipInterval = null;
+function startSimpleLipSync(){
+  // require a valid mouthIndex (number) and at least one morph target object
+  if(mouthIndex === null || Object.keys(morphTargets).length === 0) return; // nothing to animate
+  lipInterval = setInterval(()=>{ pulseMouth(Math.random()*0.6 + 0.2); }, 120);
+}
+function stopSimpleLipSync(){ if(lipInterval){ clearInterval(lipInterval); lipInterval=null; resetMouth(); } }
+
+function pulseMouth(amount){
+  for(const name in morphTargets){
+    const obj = morphTargets[name];
+    if(obj.morphTargetInfluences && typeof obj.morphTargetInfluences[mouthIndex] !== 'undefined'){
+      obj.morphTargetInfluences[mouthIndex] = amount;
+    }
+  }
+}
+function resetMouth(){ for(const name in morphTargets){ const obj = morphTargets[name]; if(obj.morphTargetInfluences && typeof obj.morphTargetInfluences[mouthIndex] !== 'undefined'){ obj.morphTargetInfluences[mouthIndex] = 0; } } }
+
+// Voice input (SpeechRecognition) — ask robot by voice
+const voiceBtn = document.getElementById('voiceInBtn');
+let recognition = null;
+if('webkitSpeechRecognition' in window || 'SpeechRecognition' in window){
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  recognition = new SR();
+  recognition.lang = 'en-US';
+  recognition.interimResults = false;
+  recognition.onresult = (ev)=>{
+    const text = ev.results[0][0].transcript;
+    document.getElementById('userInput').value = text;
+    sendMessage();
+  };
+  recognition.onerror = (e)=>{ console.warn('Speech recognition error', e); setStatus('Voice recog error'); };
+}
+voiceBtn.onclick = ()=>{
+  if(!recognition) { alert('SpeechRecognition not supported in this browser'); return; }
+  if(voiceBtn.dataset.listening==='1'){ recognition.stop(); voiceBtn.dataset.listening='0'; voiceBtn.textContent='Start Voice Input'; setStatus('Voice stopped'); }
+  else{ recognition.start(); voiceBtn.dataset.listening='1'; voiceBtn.textContent='Stop Voice Input'; setStatus('Listening...'); }
+};
+
+// utility: status
+function setStatus(s){ document.getElementById('status').textContent = 'Status: '+s; }
+
+// resize handling
+window.addEventListener('resize', ()=>{ camera.aspect = window.innerWidth/window.innerHeight; camera.updateProjectionMatrix(); renderer.setSize(window.innerWidth, window.innerHeight); });
+
+// Safety & notes: the code performs API call from the browser which exposes the key. For production, implement a server-side proxy that holds the API key and forwards requests.
+</script>
+</body>
+</html>
